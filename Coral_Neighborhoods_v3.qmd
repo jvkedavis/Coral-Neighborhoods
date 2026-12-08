@@ -1,0 +1,421 @@
+---
+title: "Coral Neighborhoods at Moore Reef"
+subtitle: "Lagoon and Back Reef: exploratory spatial and ecological comparisons"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+# 1. Setup and data validation
+
+The analysis compares two mapped plots at Moore Reef. Results describe these plots rather than independently replicated habitat populations. The original ArcGIS Pro exports are preserved unchanged.
+
+```{r}
+#| label: setup
+library(tidyverse)
+
+dir.create("figures", showWarnings = FALSE)
+dir.create("results", showWarnings = FALSE)
+
+habitats <- c(LA = "Lagoon", BA = "Back Reef")
+habitat_colors <- c("Lagoon" = "#168B8B", "Back Reef" = "#DAA33F")
+
+# Match filenames without case sensitivity (one Lagoon file uses La).
+read_export <- function(site, suffix) {
+  paths <- list.files("data", full.names = TRUE)
+  target <- paste0(site, "_", suffix, ".csv")
+  path <- paths[tolower(basename(paths)) == tolower(target)]
+  stopifnot(length(path) == 1L)
+  read_csv(path, show_col_types = FALSE) |>
+    mutate(Habitat = factor(unname(habitats[site]), levels = unname(habitats)))
+}
+
+read_pair <- function(suffix) {
+  bind_rows(read_export("LA", suffix), read_export("BA", suffix))
+}
+
+composition <- read_pair("Composition")
+morphology <- read_pair("Morphology_Clean")
+ecology <- read_pair("Morphology_Ecological")
+corals <- read_pair("Coral_Analysis")
+centroids <- read_pair("Coral_Centroids")
+neighbors <- read_pair("NN_Revised")
+
+inventory <- bind_rows(
+  count(composition, Habitat) |> mutate(Dataset = "Composition"),
+  count(morphology, Habitat) |> mutate(Dataset = "Morphology clean"),
+  count(ecology, Habitat) |> mutate(Dataset = "Morphology ecological"),
+  count(corals, Habitat) |> mutate(Dataset = "Coral analysis"),
+  count(centroids, Habitat) |> mutate(Dataset = "Coral centroids"),
+  count(neighbors, Habitat) |> mutate(Dataset = "Revised nearest neighbors")
+) |> pivot_wider(names_from = Habitat, values_from = n) |> select(Dataset, Lagoon, `Back Reef`)
+knitr::kable(inventory)
+stopifnot(all(inventory$Lagoon == c(56, 15, 15, 661, 661, 661)),
+          all(inventory$`Back Reef` == c(64, 18, 18, 1427, 1427, 1427)))
+stopifnot(all(is.finite(corals$Shape_Area)), all(corals$Shape_Area > 0),
+          all(is.finite(corals$PA_Ratio_New)), all(corals$PA_Ratio_New > 0),
+          all(is.finite(neighbors$NEAR_DIST)), all(neighbors$NEAR_DIST >= 0),
+          all(neighbors$Same_Morph %in% c(0, 1)))
+```
+
+# 2. Benthic community composition
+
+Relative ecological cover is the area of each mapped morphology category divided by the total mapped non-marker polygon area, multiplied by 100. Artificial survey markers are excluded. This is relative mapped benthic cover, not cover estimated against an independently measured survey boundary.
+
+```{r}
+#| label: cover-validation
+cover_check <- ecology |>
+  filter(CleanedMor != "markers") |>
+  group_by(Habitat) |>
+  mutate(Recalculated = 100 * SUM_Shape_Area / sum(SUM_Shape_Area)) |>
+  summarise(Mapped_area_m2 = sum(SUM_Shape_Area),
+            Cover_total = sum(Ecological_Cover),
+            Max_difference = max(abs(Recalculated - Ecological_Cover)),
+            .groups = "drop")
+knitr::kable(cover_check, digits = 6)
+stopifnot(all(abs(cover_check$Cover_total - 100) < 0.01),
+          all(cover_check$Max_difference < 0.01))
+
+cover <- ecology |>
+  filter(CleanedMor != "markers") |>
+  transmute(Habitat, Morphology = CleanedMor, Cover = Ecological_Cover) |>
+  complete(Habitat, Morphology, fill = list(Cover = 0)) |>
+  mutate(Morphology = case_when(
+    Morphology == "columnar (caab 11 290915)" ~ "Columnar",
+    Morphology == "acropora" ~ "Acropora",
+    Morphology == "branching_non_acropora" ~ "Branching non-Acropora",
+    TRUE ~ str_to_sentence(str_replace_all(Morphology, "_", " "))
+  ))
+
+cover_comparison <- cover |>
+  pivot_wider(names_from = Habitat, values_from = Cover) |>
+  mutate(Difference_pp = `Back Reef` - Lagoon) |>
+  arrange(desc(pmax(Lagoon, `Back Reef`)))
+knitr::kable(cover_comparison, digits = 2)
+write_csv(cover_comparison, "results/Benthic_Cover_Comparison.csv")
+```
+
+Categories not recorded in one plot are represented as zero mapped cover in that plot. The category labels are formatted for readability without changing the underlying classification.
+
+```{r}
+#| label: fig-benthic-cover
+#| fig-cap: "Relative mapped benthic cover by morphology in Lagoon and Back Reef. Artificial survey markers are excluded."
+#| fig-width: 8
+#| fig-height: 7
+reef_theme <- theme_minimal(base_size = 12) +
+  theme(panel.grid.major.y = element_blank(),
+        panel.grid.minor = element_blank(),
+        legend.position = "top",
+        legend.title = element_blank(),
+        plot.title = element_text(face = "bold"),
+        plot.caption = element_text(hjust = 0, color = "grey35"))
+
+cover_plot <- cover |>
+  mutate(Morphology = factor(Morphology, levels = rev(cover_comparison$Morphology))) |>
+  ggplot(aes(x = Cover, y = Morphology, fill = Habitat)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.72) +
+  scale_fill_manual(values = habitat_colors) +
+  scale_x_continuous(labels = scales::label_number(suffix = "%"),
+                     expand = expansion(mult = c(0, 0.04))) +
+  labs(x = "Relative mapped benthic cover (%)", y = NULL,
+       title = "Benthic composition at Moore Reef",
+       caption = "Survey markers excluded; values describe the two mapped plots.") +
+  reef_theme
+cover_plot
+
+ggsave("figures/01_Benthic_Cover_Full.png", cover_plot,
+       width = 8, height = 7, dpi = 300, bg = "white")
+```
+
+## Preliminary interpretation
+
+Algae accounted for the greatest relative mapped cover in both plots (59.54% in Lagoon and 52.94% in Back Reef). Back Reef had greater relative soft coral and Acropora cover, while Lagoon had greater foliose and abiotic substrate cover. These patterns are descriptive differences between the surveyed plots and do not establish habitat-level effects or ecological mechanisms.
+
+## StoryMap figure: dominant benthic categories
+
+The eight categories with the greatest maximum cover across the two plots are shown individually. All remaining non-marker categories are pooled as Other, so the displayed values still sum to 100% within each plot. The complete comparison above retains all original categories.
+
+```{r}
+#| label: fig-benthic-storymap
+#| fig-width: 9
+#| fig-height: 5.6
+#| fig-cap: "Dominant benthic categories and pooled remaining cover in the two mapped plots."
+top_eight <- head(cover_comparison$Morphology, 8)
+cover_short <- cover |>
+  mutate(Category = if_else(Morphology %in% top_eight, Morphology, "Other")) |>
+  group_by(Habitat, Category) |>
+  summarise(Cover = sum(Cover), .groups = "drop") |>
+  mutate(Category = factor(Category, levels = rev(c(top_eight, "Other"))))
+stopifnot(all(abs((cover_short |> group_by(Habitat) |>
+  summarise(total = sum(Cover)))$total - 100) < 0.01))
+dodge <- position_dodge(width = 0.82)
+cover_story <- ggplot(cover_short, aes(Cover, Category, fill = Habitat)) +
+  geom_col(position = dodge, width = 0.72) +
+  geom_text(aes(label = sprintf("%.1f%%", Cover)), position = dodge,
+            hjust = -0.15, size = 3.2, color = "#263746") +
+  scale_fill_manual(values = habitat_colors) +
+  scale_x_continuous(labels = scales::label_number(suffix = "%"),
+                     expand = expansion(mult = c(0, 0.14))) +
+  labs(title = "Benthic composition at Moore Reef",
+       x = "Relative mapped benthic cover (%)", y = NULL,
+       caption = "Other combines remaining categories; survey markers excluded.") + reef_theme
+cover_story
+ggsave("figures/01_Benthic_Cover.png", cover_story, width = 9,
+       height = 5.6, dpi = 300, bg = "white")
+write_csv(cover_short, "results/Benthic_Cover_StoryMap.csv")
+```
+
+# 3. Coral polygon size
+
+Polygon areas were taken from the projected ArcGIS analysis layers. They represent mapped coral features, which are not necessarily individual colonies. Areas are positively skewed; medians and interquartile ranges are reported alongside means and standard deviations. A logarithmic axis displays the full range without removing large polygons.
+
+```{r}
+#| label: coral-area-summary
+area_summary <- corals |>
+  group_by(Habitat) |>
+  summarise(n = n(), Total_m2 = sum(Shape_Area), Mean_m2 = mean(Shape_Area),
+            SD_m2 = sd(Shape_Area), Median_m2 = median(Shape_Area),
+            Q1_m2 = quantile(Shape_Area, 0.25), Q3_m2 = quantile(Shape_Area, 0.75),
+            Min_m2 = min(Shape_Area), Max_m2 = max(Shape_Area), .groups = "drop")
+knitr::kable(area_summary, digits = 6)
+write_csv(area_summary, "results/Coral_Area_Summary.csv")
+```
+
+```{r}
+#| label: fig-coral-area
+#| fig-width: 7
+#| fig-height: 4.8
+#| fig-cap: "Distribution of mapped coral polygon area. Boxes show the median and interquartile range on a logarithmic axis; points outside whiskers are retained."
+area_plot <- ggplot(corals, aes(Habitat, Shape_Area, fill = Habitat)) +
+  geom_boxplot(width = 0.48, alpha = 0.85, outlier.size = 1.3,
+               outlier.alpha = 0.45) +
+  scale_fill_manual(values = habitat_colors) +
+  scale_y_log10(labels = scales::label_number()) +
+  labs(title = "Coral polygon size", x = NULL,
+       y = "Polygon area (m²; log scale)",
+       caption = "Lagoon: 661 polygons | Back Reef: 1,427 polygons") +
+  reef_theme + theme(legend.position = "none", panel.grid.major.y = element_line(color = "grey90"))
+area_plot
+ggsave("figures/02_Coral_Polygon_Area.png", area_plot, width = 7,
+       height = 4.8, dpi = 300, bg = "white")
+```
+
+The median polygon area was approximately 0.00504 m² in Lagoon and 0.00925 m² in Back Reef. Mean areas were closer (0.02526 and 0.02751 m²), reflecting skewed distributions, including a particularly large Lagoon polygon (6.31 m²). This comparison is descriptive; the polygons are not independent habitat replicates.
+
+# 4. Perimeter-to-area ratio
+
+The recalculated `PA_Ratio_New` field expresses perimeter divided by area (m⁻¹). Larger ratios indicate more mapped boundary per unit area, but are strongly dependent on polygon size as well as shape. For geometrically similar polygons the ratio decreases as area increases. Therefore, differences in this ratio cannot independently demonstrate differences in morphological complexity.
+
+```{r}
+#| label: pa-summary
+pa_summary <- corals |>
+  group_by(Habitat) |>
+  summarise(n = n(), Mean = mean(PA_Ratio_New), SD = sd(PA_Ratio_New),
+            Median = median(PA_Ratio_New), Q1 = quantile(PA_Ratio_New, 0.25),
+            Q3 = quantile(PA_Ratio_New, 0.75), Min = min(PA_Ratio_New),
+            Max = max(PA_Ratio_New),
+            Area_PA_Spearman = cor(Shape_Area, PA_Ratio_New, method = "spearman"),
+            .groups = "drop")
+knitr::kable(pa_summary, digits = 3)
+write_csv(pa_summary, "results/Coral_PA_Summary.csv")
+```
+
+```{r}
+#| label: fig-pa-ratio
+#| fig-width: 7
+#| fig-height: 4.8
+#| fig-cap: "Perimeter-to-area ratios of coral polygons, shown on a logarithmic axis."
+pa_plot <- ggplot(corals, aes(Habitat, PA_Ratio_New, fill = Habitat)) +
+  geom_boxplot(width = 0.48, alpha = 0.85, outlier.size = 1.3,
+               outlier.alpha = 0.45) +
+  scale_fill_manual(values = habitat_colors) +
+  scale_y_log10(labels = scales::label_number()) +
+  labs(title = "Coral perimeter-to-area ratio", x = NULL,
+       y = expression("Perimeter / area ("*m^{-1}*"; log scale)"),
+       caption = "Ratio depends on both polygon size and shape.") +
+  reef_theme + theme(legend.position = "none", panel.grid.major.y = element_line(color = "grey90"))
+pa_plot
+ggsave("figures/03_Perimeter_Area_Ratio.png", pa_plot, width = 7,
+       height = 4.8, dpi = 300, bg = "white")
+```
+
+```{r}
+#| label: fig-area-pa
+#| fig-width: 8
+#| fig-height: 4.8
+#| fig-cap: "Relationship between mapped polygon area and perimeter-to-area ratio; both axes are logarithmic."
+area_pa_plot <- ggplot(corals, aes(Shape_Area, PA_Ratio_New, color = Habitat)) +
+  geom_point(alpha = 0.45, size = 1.3) +
+  facet_wrap(~Habitat) +
+  scale_color_manual(values = habitat_colors) +
+  scale_x_log10(labels = scales::label_number()) +
+  scale_y_log10(labels = scales::label_number()) +
+  labs(title = "Polygon size and boundary-to-area relationship",
+       x = "Polygon area (m²; log scale)", y = expression("Perimeter / area ("*m^{-1}*"; log scale)")) +
+  reef_theme + theme(legend.position = "none")
+area_pa_plot
+ggsave("figures/04_Area_PA_Relationship.png", area_pa_plot, width = 8,
+       height = 4.8, dpi = 300, bg = "white")
+```
+
+Median perimeter-to-area ratios were 61.38 m⁻¹ in Lagoon and 48.41 m⁻¹ in Back Reef. Within both plots the ratio was strongly negatively associated with polygon area (Spearman rho approximately −0.98). The higher Lagoon median ratio is consistent with its smaller median polygon area, but a causal explanation or an independent difference in shape cannot be established. No polygon-level significance tests are used to infer habitat effects because there is only one mapped plot per habitat.
+
+# 5. Coral spatial neighborhoods
+
+Revised nearest-neighbor distances were calculated between coral polygon centroids using planar distances in the projected GIS layers, without restricting searches to cleaning sections. Each polygon contributes one directed nearest-neighbor link. Centroid distance is not the distance between coral boundaries. Coincident centroids are retained, including zero distances.
+
+```{r}
+#| label: nn-summary
+nn_summary <- neighbors |>
+  group_by(Habitat) |>
+  summarise(n = n(), Mean_m = mean(NEAR_DIST), SD_m = sd(NEAR_DIST),
+            Median_m = median(NEAR_DIST), Q1_m = quantile(NEAR_DIST, .25),
+            Q3_m = quantile(NEAR_DIST, .75), Min_m = min(NEAR_DIST),
+            Max_m = max(NEAR_DIST), Zero_distances = sum(NEAR_DIST == 0),
+            .groups = "drop")
+knitr::kable(nn_summary, digits = 4)
+write_csv(nn_summary, "results/NN_Distance_Summary.csv")
+```
+
+```{r}
+#| label: fig-nn-distance
+#| fig-width: 8
+#| fig-height: 4.8
+#| fig-cap: "Empirical cumulative distributions of nearest-neighbor centroid distances. All observations, including zero distances, are retained."
+nn_plot <- ggplot(neighbors, aes(NEAR_DIST * 100, color = Habitat)) +
+  stat_ecdf(geom = "step", linewidth = 1.1) +
+  scale_color_manual(values = habitat_colors) +
+  scale_y_continuous(labels = scales::label_percent()) +
+  labs(title = "How close are coral neighbors?", x = "Nearest-neighbor distance (cm)",
+       y = "Cumulative proportion of polygons") + reef_theme +
+  theme(panel.grid.major.y = element_line(color = "grey90"))
+nn_plot
+ggsave("figures/05_NN_Distance.png", nn_plot, width = 8, height = 4.8, dpi = 300, bg = "white")
+```
+
+## Exploratory average nearest-neighbor index
+
+The expected mean distance under homogeneous complete spatial randomness is 0.5 times the square root of area divided by the number of points. For consistency with the GIS analysis, the summed mapped polygon area (including markers) is used as a proxy for the observation window. This is not an independently measured survey footprint. Overlap, gaps, plot boundaries, unequal polygon sizes, and coincident centroids limit interpretation. The index is reported as an exploratory descriptor rather than a formal test of habitat differences.
+
+```{r}
+#| label: ann-summary
+ann_summary <- morphology |>
+  group_by(Habitat) |>
+  summarise(Window_proxy_m2 = sum(SUM_Shape_Area), .groups = "drop") |>
+  left_join(nn_summary, by = "Habitat") |>
+  mutate(Expected_m = 0.5 * sqrt(Window_proxy_m2 / n),
+         ANN_index = Mean_m / Expected_m) |>
+  select(Habitat, n, Window_proxy_m2, Mean_m, Expected_m, ANN_index)
+knitr::kable(ann_summary, digits = 4)
+write_csv(ann_summary, "results/ANN_Index.csv")
+```
+
+```{r}
+#| label: fig-ann-index
+#| fig-width: 7
+#| fig-height: 4
+#| fig-cap: "Exploratory observed-to-expected mean nearest-neighbor distance ratios. The reference line at one represents the homogeneous random-point expectation under the approximate window area."
+ann_plot <- ggplot(ann_summary, aes(Habitat, ANN_index, fill = Habitat)) +
+  geom_col(width = .48) + geom_hline(yintercept = 1, linetype = "dashed", color = "grey30") +
+  geom_text(aes(label = sprintf("%.2f", ANN_index)), vjust = -.6) +
+  scale_fill_manual(values = habitat_colors) +
+  scale_y_continuous(expand = expansion(mult = c(0, .15))) +
+  labs(title = "Exploratory spatial arrangement", x = NULL, y = "Average nearest-neighbor index",
+       caption = "Window area approximated using summed mapped polygon area.") +
+  reef_theme + theme(legend.position = "none")
+ann_plot
+ggsave("figures/06_ANN_Index.png", ann_plot, width = 7, height = 4, dpi = 300, bg = "white")
+```
+
+# 6. Morphological neighborhood associations
+
+Same-morphology links are counted using focal and nearest-neighbor morphology labels in the revised tables. Reciprocal links remain separate directed observations. A random-labeling model keeps the nearest-neighbor graph and morphology counts fixed within each plot, and permutes morphology labels over its vertices. This accounts for differences in morphology frequency by polygon count, rather than area cover, and preserves dependence between links sharing a vertex. It does not control for spatial environmental gradients, polygon size, or segmentation effects.
+
+```{r}
+#| label: morphology-associations
+association_summary <- neighbors |>
+  group_by(Habitat) |>
+  summarise(n = n(), Same = sum(Same_Morph == 1), Different = sum(Same_Morph == 0),
+            Same_pct = 100 * Same / n, .groups = "drop")
+knitr::kable(association_summary, digits = 2)
+write_csv(association_summary, "results/NN_Morphology_Associations.csv")
+```
+
+```{r}
+#| label: fig-morphology-associations
+#| fig-width: 7
+#| fig-height: 4.5
+association_plot <- association_summary |>
+  pivot_longer(c(Same, Different), names_to = "Association", values_to = "Count") |>
+  mutate(Proportion = Count / n, Association = factor(Association, levels = c("Different", "Same"))) |>
+  ggplot(aes(Habitat, Proportion, fill = Association)) +
+  geom_col(width = .55) +
+  geom_text(aes(label = scales::percent(Proportion, accuracy = .1)),
+            position = position_stack(vjust = .5), color = "black") +
+  scale_fill_manual(values = c("Same" = "#56B4E9", "Different" = "#DAA33F")) +
+  scale_y_continuous(labels = scales::label_percent(), expand = expansion(mult = c(0, .03))) +
+  labs(title = "Morphology of nearest neighbors", x = NULL, y = "Proportion of directed links") + reef_theme
+association_plot
+ggsave("figures/07_NN_Morphology_Associations.png", association_plot, width = 7, height = 4.5, dpi = 300, bg = "white")
+```
+
+## Observed versus random-labeling expectation
+
+For each plot, every focal ID must be unique, every neighbor ID must resolve to a focal ID, and no link may point to itself. The linked morphology labels and same-morphology flags are independently checked against the focal labels. No join to polygon or centroid export row numbers is assumed. The analytic expectation is the sum of n(k) times (n(k)-1) across morphology categories divided by N times (N-1). The simulation uses 9,999 permutations and a one-sided Monte Carlo test for excess same-morphology links. The central 95% null interval describes simulated statistics, not a confidence interval for the observed proportion.
+
+```{r}
+#| label: random-labeling
+set.seed(42)
+B <- 9999L
+random_labels <- function(d) {
+  j <- match(d$NEAR_FID, d$IN_FID)
+  x <- as.character(d$CleanedMor)
+  stopifnot(!anyNA(d$IN_FID), !anyDuplicated(d$IN_FID), !anyNA(j),
+            all(d$IN_FID != d$NEAR_FID), !anyNA(x),
+            all(x[j] == d$CleanedMor_1),
+            all(as.integer(x == x[j]) == d$Same_Morph))
+  counts <- as.numeric(table(x))
+  N <- length(x)
+  observed <- mean(x == x[j])
+  expected <- sum(counts * (counts - 1)) / (N * (N - 1))
+  simulated <- replicate(B, {
+    shuffled <- sample(x, replace = FALSE)
+    mean(shuffled == shuffled[j])
+  })
+  tibble(Observed = observed, Expected = expected,
+         Null_low = unname(quantile(simulated, .025)),
+         Null_high = unname(quantile(simulated, .975)),
+         Excess_pp = 100 * (observed - expected),
+         P_upper = (1 + sum(simulated >= observed)) / (B + 1))
+}
+null_summary <- neighbors |> group_by(Habitat) |>
+  group_modify(~ random_labels(.x)) |> ungroup()
+knitr::kable(null_summary, digits = 4)
+write_csv(null_summary, "results/Random_Labeling_Summary.csv")
+```
+
+```{r}
+#| label: fig-random-labeling
+#| fig-width: 8
+#| fig-height: 4.8
+#| fig-cap: "Observed same-morphology proportions (colored circles), analytical random-labeling expectations (open diamonds), and central 95% simulated null intervals (gray bars)."
+null_plot <- ggplot(null_summary, aes(Habitat)) +
+  geom_linerange(aes(ymin = Null_low, ymax = Null_high), linewidth = 2, color = "grey55") +
+  geom_point(aes(y = Expected), shape = 23, fill = "white", size = 4) +
+  geom_point(aes(y = Observed, color = Habitat), size = 4) +
+  geom_text(aes(y = Observed, label = scales::percent(Observed, accuracy = .1)), vjust = -1) +
+  scale_color_manual(values = habitat_colors) +
+  scale_y_continuous(labels = scales::label_percent(), limits = c(0, .5)) +
+  labs(title = "Do similar morphologies occur together?", x = NULL,
+       y = "Same-morphology nearest-neighbor links",
+       caption = "Circles: observed | Diamonds: random expectation | Bars: 95% null interval") +
+  reef_theme + theme(legend.position = "none", panel.grid.major.y = element_line(color = "grey90"))
+null_plot
+ggsave("figures/08_Morphology_Random_Labeling.png", null_plot, width = 8, height = 4.8, dpi = 300, bg = "white")
+```
+
+Both plots have more same-morphology links than expected from their polygon-count composition under random labeling. This indicates spatial association relative to the specified null model, not proof of competition, facilitation, or a causal habitat effect. Differences between plots remain descriptive because there is no independent habitat replication. Morphology classes are not necessarily species, and polygons are not necessarily individual colonies.
